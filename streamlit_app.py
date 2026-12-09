@@ -45,7 +45,7 @@ from boe_converter.excel_writer import (
 from boe_converter.orchestrator import ConversionOrchestrator
 
 st.set_page_config(page_title="Bill of Entry Converter", page_icon="📄", layout="wide")
-st.caption("App version: 2026.12.08")
+st.caption("App version: 2026.12.09")
 
 
 # ---------------------------------------------------------------------------

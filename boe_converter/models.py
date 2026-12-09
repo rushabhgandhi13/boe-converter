@@ -131,7 +131,8 @@ class LineItem:
     # price or amount for this serial; empty when the invoice was absent, the
     # row unmatched, a side non-numeric, or all compared values agreed. Names
     # the differing fields (subset of "quantity", "unit_price_usd",
-    # "amount_usd"). Read by the Excel generator only - never fabricated,
+    # "amount_usd", "unit"). A unit conflict preserves the BOE's conversion.
+    # Read by the Excel generator only - never fabricated,
     # never affects any math.
     invoice_mismatch: tuple[str, ...] = ()
 

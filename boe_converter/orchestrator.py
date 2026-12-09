@@ -59,7 +59,7 @@ from boe_converter.models import (
     ReviewFlagSet,
 )
 from boe_converter.parser import PdfParser
-from boe_converter.units import tape_pcs_override
+from boe_converter.units import WEIGHT_UNITS, kgs_factor, pcs_factor, tape_pcs_override
 from boe_converter.validator import UploadValidator
 
 logger = logging.getLogger(__name__)
@@ -311,10 +311,15 @@ class ConversionOrchestrator:
         column ``G``) and overrides the description with the invoice's
         ``DESCRIPTION OF GOODS`` (Excel column ``E`` / the stock name), which the
         user prefers over the terser BOE description when an invoice is supplied.
-        When the invoice merges a CTNS cell over several lines (a shared carton
-        group), the group's first line carries the count plus its ``carton_group``
-        so the Excel writer merges column G over the same rows and the total
-        counts the group once.
+        When the invoice states a different commercial unit for the same numeric
+        quantity (the BOE's generic customs ``NOS`` vs the supplier's ``ROLL``),
+        that invoice unit replaces the BOE unit for the Excel/Tally stock line
+        only when it preserves the BOE's stock-conversion rules. A different
+        quantity or incompatible unit keeps the BOE unit for review.
+        When the invoice merges a CTNS cell over several lines (a shared
+        carton group), the group's first line carries the count plus its
+        ``carton_group`` so the Excel writer merges column G over the same rows
+        and the total counts the group once.
         Lines absent from the invoice keep their BOE values. Any failure
         (unreadable invoice, unexpected layout) is swallowed and logged - the BOE
         conversion proceeds unchanged so an optional, malformed invoice never
@@ -354,9 +359,46 @@ class ConversionOrchestrator:
             # precedence over the BOE description (Excel column E / stock name).
             if detail.get("description") is not None:
                 changes["description"] = detail["description"]
-            mismatched = self._invoice_value_mismatches(item, detail)
+            # Use the invoice's commercial unit when it describes the same
+            # numeric quantity. The BOE UQC can be the customs generic NOS
+            # while the supplier sells the goods in ROLLs; the stock line must
+            # follow the invoice. A differing quantity is a real mismatch and
+            # keeps the BOE unit, so the red row is reviewed instead of silently
+            # relabelling it.
+            mismatched = list(self._invoice_value_mismatches(item, detail))
+            invoice_unit = detail.get("unit")
+            if isinstance(invoice_unit, RawValue) and not invoice_unit.is_missing:
+                inv_qty = _detail_number(detail, "quantity")
+                boe_qty = _as_number(item.quantity)
+                if (
+                    inv_qty is not None
+                    and boe_qty is not None
+                    and math.isclose(
+                        boe_qty, inv_qty, rel_tol=0, abs_tol=1e-6
+                    )
+                ):
+                    boe_unit = str(item.unit.parsed or "").strip().upper()
+                    inv_unit = str(invoice_unit.parsed or "").strip().upper()
+                    description = getattr(item.description, "parsed", None)
+                    # Equal numbers don't make tons/kilograms or dozens/pieces
+                    # interchangeable. Keep established booking conversions,
+                    # including tape piece counts, and flag a unit conflict.
+                    same_basis = (
+                        bool(boe_unit and inv_unit)
+                        and not item.unit.is_unparseable
+                        and not invoice_unit.is_unparseable
+                        and pcs_factor(boe_unit) == pcs_factor(inv_unit)
+                        and kgs_factor(boe_unit) == kgs_factor(inv_unit)
+                        and (boe_unit in WEIGHT_UNITS) == (inv_unit in WEIGHT_UNITS)
+                        and tape_pcs_override(description, boe_unit)
+                        == tape_pcs_override(description, inv_unit)
+                    )
+                    if same_basis:
+                        changes["unit"] = invoice_unit
+                    else:
+                        mismatched.append("unit")
             if mismatched:
-                changes["invoice_mismatch"] = mismatched
+                changes["invoice_mismatch"] = tuple(mismatched)
             new_items.append(replace(item, **changes) if changes else item)
         return replace(extracted, line_items=new_items)
 
@@ -402,7 +444,7 @@ class ConversionOrchestrator:
             not weighed_tape
             and boe_qty is not None
             and inv_qty is not None
-            and not math.isclose(boe_qty, inv_qty, rel_tol=1e-9, abs_tol=1e-6)
+            and not math.isclose(boe_qty, inv_qty, rel_tol=0, abs_tol=1e-6)
         ):
             mismatched.append("quantity")
         inv_price = _detail_number(detail, "unit_price")

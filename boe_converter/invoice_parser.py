@@ -28,8 +28,8 @@ from boe_converter.models import RawValue
 _UNIT_RE = re.compile(r"^[A-Za-z]{2,4}$")
 _UNITS = {
     "PCS", "PC", "DOZ", "KGS", "KG", "GRS", "THD", "SET", "NOS", "EA", "UNT",
-    "MTR", "PRS", "BOX", "MTS", "MT", "CTN", "PKT", "BAG", "ROL", "YDS",
-    "LTR", "SQM", "PAIR",
+    "MTR", "PRS", "BOX", "MTS", "MT", "CTN", "PKT", "BAG", "ROL", "ROLL",
+    "YDS", "LTR", "SQM", "PAIR",
 }
 
 # Horizontal half-width (points) of the carton column band around the ``CTNS``
@@ -67,6 +67,12 @@ _VALUE_TOKENS = {"QTY": "quantity", "PRICE": "unit_price", "AMOUNT": "amount"}
 # a neighbouring column's numbers; the unit column between QTY and PRICE holds
 # no numerics (fused ``4000THD`` splits are centred on it, outside every band).
 _VALUE_BAND = 20.0
+
+# Tolerance (points) for a unit token's left edge to count as sitting between
+# the QTY and UNIT PRICE columns. The supplier's unit column has no ``UNIT``
+# header of its own (the header word belongs to ``UNIT PRICE``), so the value
+# is recovered from its position in that gap.
+_UNIT_COL_GAP = 6.0
 
 # How many geometric rows above the carton-label row belong to the same header
 # block. Suppliers split the column header across two or three lines (e.g.
@@ -243,9 +249,10 @@ class InvoicePackingListParser:
 
         Reads the invoice line table (packing-list pages and the totals row are
         skipped). For each line the per-line carton count (``TOTAL CTNS`` column),
-        the ``DESCRIPTION OF GOODS`` text, and the ``TOTAL QTY`` / ``UNIT PRICE``
-        / ``TOTAL AMOUNT`` values are captured, keyed by ``SR NO`` (which maps
-        1:1 to the BOE line serial). Blank cells yield ``None`` for that field.
+        the ``DESCRIPTION OF GOODS`` text, the commercial unit, and the
+        ``TOTAL QTY`` / ``UNIT PRICE`` / ``TOTAL AMOUNT`` values are captured,
+        keyed by ``SR NO`` (which maps 1:1 to the BOE line serial). Blank cells
+        yield ``None`` for that field.
         ``doc`` may be a path, bytes buffer, or an opened ``pdfplumber.PDF``.
         """
         handle, pages, should_close = self._resolve(doc)
@@ -432,6 +439,38 @@ class InvoicePackingListParser:
         )
         return self._money_value("".join(w["text"].strip() for w in nearest))
 
+    def _row_unit(
+        self, gate: list[dict], value_centers: dict[str, float]
+    ) -> RawValue | None:
+        """The commercial unit printed between the QTY and UNIT PRICE columns.
+
+        The layout has no standalone ``UNIT`` header (the header word belongs
+        to ``UNIT PRICE``), so the unit value is positional: a recognised unit
+        token whose left edge falls in the gap between the quantity and
+        unit-price columns. Returns the token as printed (parsed upper-cased),
+        or ``None`` when the row carries no such token. A description word
+        that happens to look like a unit sits far to the left, outside the
+        gap, so it cannot be mistaken for the column value.
+        """
+        qty = value_centers.get("quantity")
+        price = value_centers.get("unit_price")
+        if qty is None or price is None:
+            return None
+        left, right = sorted((qty, price))
+        candidates: list[tuple[float, dict, str]] = []
+        for word in gate:
+            token = _unit_token(word["text"])
+            if token is None:
+                continue
+            x0 = float(word["x0"])
+            if left - _UNIT_COL_GAP <= x0 <= right + _UNIT_COL_GAP:
+                midpoint = (left + right) / 2.0
+                candidates.append((abs(self._center(word) - midpoint), word, token))
+        if not candidates:
+            return None
+        _, word, token = min(candidates, key=lambda item: item[0])
+        return RawValue(raw_text=word["text"].strip(), parsed=token)
+
     def _parse_page(self, page, details: dict[int, dict]) -> None:
         rows = self._rows(page)
         rows = _stitch_split_rows(rows)
@@ -489,7 +528,11 @@ class InvoicePackingListParser:
             # must not replace the real line 1, on this page or an earlier one.
             if serial in details:
                 continue
-            entry = details[serial] = {"cartons": None, "description": None}
+            entry = details[serial] = {
+                "cartons": None,
+                "description": None,
+                "unit": None,
+            }
 
             # Carton count: numeric token(s) whose centre falls in the CTNS
             # band. Adjacent digit tokens are joined first: extractors can
@@ -505,6 +548,12 @@ class InvoicePackingListParser:
                 entry["cartons"] = self._carton_value(
                     self._join_number_tokens(ctn_words)
                 )
+
+            # The commercial unit (ROLL / PCS / DOZ ...) between QTY and PRICE.
+            # The BOE always has a UQC, but it can be the customs generic NOS
+            # while the supplier invoices the goods in rolls; the orchestrator
+            # uses this token for that commercial unit when it is present.
+            entry["unit"] = self._row_unit(gate, value_centers)
 
             # TOTAL QTY / UNIT PRICE / TOTAL AMOUNT under their own header
             # columns (located once per page above). A column whose header word
